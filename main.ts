@@ -49,23 +49,23 @@ function idCube(): Cubie {
 function cloneCube(a: Cubie): Cubie {
   return { cp: a.cp.slice(), co: a.co.slice(), ep: a.ep.slice(), eo: a.eo.slice() };
 }
+const _ncp = new Uint8Array(8), _nco = new Uint8Array(8);
 function mulCorner(a: Cubie, cp: ArrayLike<number>, co: ArrayLike<number>) {
-  const ncp = new Uint8Array(8), nco = new Uint8Array(8);
   for (let i = 0; i < 8; i++) {
     const f = cp[i];
-    ncp[i] = a.cp[f];
-    nco[i] = (a.co[f] + co[i]) % 3;
+    _ncp[i] = a.cp[f];
+    _nco[i] = (a.co[f] + co[i]) % 3;
   }
-  a.cp = ncp; a.co = nco;
+  a.cp.set(_ncp); a.co.set(_nco);
 }
+const _nep = new Uint8Array(12), _neo = new Uint8Array(12);
 function mulEdge(a: Cubie, ep: ArrayLike<number>, eo: ArrayLike<number>) {
-  const nep = new Uint8Array(12), neo = new Uint8Array(12);
   for (let i = 0; i < 12; i++) {
     const f = ep[i];
-    nep[i] = a.ep[f];
-    neo[i] = a.eo[f] ^ eo[i];
+    _nep[i] = a.ep[f];
+    _neo[i] = a.eo[f] ^ eo[i];
   }
-  a.ep = nep; a.eo = neo;
+  a.ep.set(_nep); a.eo.set(_neo);
 }
 function turnCube(a: Cubie, m: number) {
   const f = (m / 3) | 0, p = m % 3;
@@ -714,12 +714,14 @@ function initTables() {
   bfsPrun(prunSliceTwist, N_TWIST_SYM, N_SLICE, 16, 18, twistRep, twist2sym, twistSelf, twistMove, sliceMove, sliceConj);
   bfsPrun(prunSliceFlip, N_FLIP_SYM, N_SLICE, 8, 18, flipRep, flip2sym, flipSelf, flipMove, sliceMove, sliceConj8);
   bfsPrun(prunTwistFlip, N_FLIP_SYM, N_TWIST, 8, 18, flipRep, flip2sym, flipSelf, flipMove, twistMove, twistConj8);
+  // Remap low 4 bits of flip2sym directly to D4h sym index (0..15) to avoid D2H[] lookup in hot loop
+  for (let i = 0; i < N_FLIP; i++) flip2sym[i] = (flip2sym[i] & ~15) | D2H[flip2sym[i] & 15];
 
   // Phase 2 pruning tables
   const combMoveC = new Uint8Array(N_COMB8 * 10);
   const combMoveE = new Uint8Array(N_COMB8 * 10);
   for (let comb = 0; comb < N_COMB8; comb++) {
-    const p = merge8[comb * 576]; // any perm with this comb
+    const p = merge8[comb * 576];
     for (let mi = 0; mi < 10; mi++) {
       combMoveC[comb * 10 + mi] = perm8ToComb[cpermMove2[p * 10 + mi]];
       combMoveE[comb * 10 + mi] = perm8ToComb[epermMove2[p * 10 + mi]];
@@ -731,114 +733,81 @@ function initTables() {
   bfsPrun(prunEPermCComb, N_PERM8_SYM, N_COMB8, 16, 10, epermRep, eperm2sym, epermSelf, epermMove2, combMoveC, ccombConj);
 }
 
-// Lookup helpers (inlined in hot loops below)
 function dist1(twist: number, flip: number, slice: number): number {
-  const ts = twist2sym[twist];
-  const d1 = prunSliceTwist[(ts >>> 4) * N_SLICE + sliceConj[slice * 16 + (ts & 15)]];
   const fs = flip2sym[flip];
-  const fcls = fs >>> 4, fsym = D2H[fs & 15];
-  const d2 = prunSliceFlip[fcls * N_SLICE + sliceConj[slice * 16 + fsym]];
-  const d3 = prunTwistFlip[fcls * N_TWIST + twistConj[twist * 16 + fsym]];
-  return d1 > d2 ? (d1 > d3 ? d1 : d3) : (d2 > d3 ? d2 : d3);
+  const fcls = fs >>> 4, fsym = fs & 15;
+  let d = prunTwistFlip[fcls * N_TWIST + twistConj[twist * 16 + fsym]];
+  let t = prunSliceFlip[fcls * N_SLICE + sliceConj[slice * 16 + fsym]];
+  if (t > d) d = t;
+  const ts = twist2sym[twist];
+  t = prunSliceTwist[(ts >>> 4) * N_SLICE + sliceConj[slice * 16 + (ts & 15)]];
+  return t > d ? t : d;
 }
+
 function dist2(cp: number, ep: number, mp: number): number {
   const cs = cperm2sym[cp];
   const cc = cs >>> 4, csym = cs & 15;
   const es = eperm2sym[ep];
   const ec = es >>> 4, esym = es & 15;
-  let d = prunCPermMPerm[cc * N_MPERM + mpermConj[mp * 16 + csym]];
-  let t = prunEPermMPerm[ec * N_MPERM + mpermConj[mp * 16 + esym]];
+  let d = prunCPermEComb[cc * N_COMB8 + ecombConj[perm8ToComb[ep] * 16 + csym]];
+  let t = prunEPermCComb[ec * N_COMB8 + ccombConj[perm8ToComb[cp] * 16 + esym]];
   if (t > d) d = t;
-  t = prunCPermEComb[cc * N_COMB8 + ecombConj[perm8ToComb[ep] * 16 + csym]];
+  t = prunCPermMPerm[cc * N_MPERM + mpermConj[mp * 16 + csym]];
   if (t > d) d = t;
-  t = prunEPermCComb[ec * N_COMB8 + ccombConj[perm8ToComb[cp] * 16 + esym]];
+  t = prunEPermMPerm[ec * N_MPERM + mpermConj[mp * 16 + esym]];
   return t > d ? t : d;
 }
 
-// ---------------------------------------------------------------- single-view solver (Slice 1)
-function solveOne(cube: Cubie, nodeBudget: number): { moves: number[]; spent: number } {
-  if (isSolved(cube)) return { moves: [], spent: 0 };
-  const twist0 = getTwist(cube.co);
-  const flip0 = getFlip(cube.eo);
-  const e40 = getEdge4(cube.ep, 8);
+interface View {
+  invSym: number;
+  inv: number;
+  twist0: number;
+  flip0: number;
+  e40: number;
+  slice0: number;
+  u40: number;
+  d40: number;
+  uc40: number;
+  dc40: number;
+  minD1: number;
+}
+
+function makeView(faceStr: string, axis: number, inv: number): View {
+  const sym = axis * 16;
+  let c = fromFacelets(sym === 0 ? faceStr : conjFacelets(faceStr, sym));
+  if (inv) c = invCube(c);
+  const twist0 = getTwist(c.co);
+  const flip0 = getFlip(c.eo);
+  const e40 = getEdge4(c.ep, 8);
   const slice0 = (e40 / 24) | 0;
-  const u40 = getEdge4(cube.ep, 0);
-  const d40 = getEdge4(cube.ep, 4);
-  const uc40 = getCorn4(cube.cp, 0);
-  const dc40 = getCorn4(cube.cp, 4);
+  return {
+    invSym: symInv48[sym],
+    inv,
+    twist0,
+    flip0,
+    e40,
+    slice0,
+    u40: getEdge4(c.ep, 0),
+    d40: getEdge4(c.ep, 4),
+    uc40: getCorn4(c.cp, 0),
+    dc40: getCorn4(c.cp, 4),
+    minD1: dist1(twist0, flip0, slice0),
+  };
+}
 
-  const path = new Int8Array(32);
-  let best: number[] | null = null;
-  let bestLen = 25;
-  let spent = 0;
-  let stop = false;
-
-  function phase2(depth: number, togo: number, cp: number, ep: number, mp: number, last: number, bound: boolean): boolean {
-    if (++spent > nodeBudget) { stop = true; return false; }
-    if (togo === 0) return cp === 0 && ep === 0 && mp === 0;
-    if (dist2(cp, ep, mp) > togo) return false;
-    const next = bound ? NEXT2_BOUND[last] : NEXT2[last];
-    const cpB = cp * 10, epB = ep * 10, mpB = mp * 10;
-    for (let k = 0; k < next.length; k++) {
-      const mi = next[k];
-      const m = MOVES2[mi];
-      path[depth] = m;
-      if (phase2(depth + 1, togo - 1, cpermMove2[cpB + mi], epermMove2[epB + mi], mpermMove2[mpB + mi], (m / 3) | 0, false)) return true;
-      if (stop) return false;
-    }
-    return false;
-  }
-
-  function startPhase2(d1: number) {
-    let e4 = e40, u4 = u40, d4 = d40, uc4 = uc40, dc4 = dc40;
-    for (let i = 0; i < d1; i++) {
-      const m = path[i];
-      e4 = edge4Move[e4 * 18 + m];
-      u4 = edge4Move[u4 * 18 + m];
-      d4 = edge4Move[d4 * 18 + m];
-      uc4 = corn4Move[uc4 * 18 + m];
-      dc4 = corn4Move[dc4 * 18 + m];
-    }
-    const mp = e4; // slice === 0 so e4 in 0..23
-    const ep = merge8[(comb12to8[(u4 / 24) | 0] * 24 + (u4 % 24)) * 24 + (d4 % 24)];
-    const cp = merge8[(((uc4 / 24) | 0) * 24 + (uc4 % 24)) * 24 + (dc4 % 24)];
-    const d2min = dist2(cp, ep, mp);
-    if (d1 + d2min >= bestLen) return;
-    const last = d1 === 0 ? 6 : (path[d1 - 1] / 3) | 0;
-    for (let d2 = d2min; d1 + d2 < bestLen; d2++) {
-      if (phase2(d1, d2, cp, ep, mp, last, d1 > 0)) {
-        best = Array.from(path.subarray(0, d1 + d2));
-        bestLen = d1 + d2;
-        if (bestLen <= 13) stop = true;
-        return;
-      }
-      if (stop) return;
+function mapSolution(path: Int8Array, len: number, invSym: number, inv: number): number[] {
+  const out = new Array<number>(len);
+  const sBase = invSym * 18;
+  if (!inv) {
+    for (let i = 0; i < len; i++) out[i] = symMove[sBase + path[i]];
+  } else {
+    for (let i = 0; i < len; i++) {
+      const m = path[len - 1 - i];
+      const invM = ((m / 3) | 0) * 3 + (2 - (m % 3));
+      out[i] = symMove[sBase + invM];
     }
   }
-
-  function phase1(depth: number, togo: number, twist: number, flip: number, slice: number, last: number) {
-    if (++spent > nodeBudget) { stop = true; return; }
-    if (togo === 0) {
-      if (twist === 0 && flip === 0 && slice === 0) startPhase2(depth);
-      return;
-    }
-    const d = dist1(twist, flip, slice);
-    if (d > togo) return;
-    if (togo === 1 && d === 0) return;
-    const next = togo === 1 ? NEXT1_LAST[last] : NEXT1[last];
-    const tB = twist * 18, fB = flip * 18, sB = slice * 18;
-    for (let k = 0; k < next.length; k++) {
-      const m = next[k];
-      path[depth] = m;
-      phase1(depth + 1, togo - 1, twistMove[tB + m], flipMove[fB + m], sliceMove[sB + m], (m / 3) | 0);
-      if (stop || depth + togo >= bestLen) return;
-    }
-  }
-
-  for (let d1 = 0; d1 < bestLen && !stop; d1++) {
-    phase1(0, d1, twist0, flip0, slice0, 6);
-  }
-  return { moves: best ?? [], spent };
+  return out;
 }
 
 function verify(orig: Cubie, moves: number[]): boolean {
@@ -847,22 +816,199 @@ function verify(orig: Cubie, moves: number[]): boolean {
   return isSolved(c);
 }
 
+// ---------------------------------------------------------------- 6-view interleaved solver (Slice 2)
+function solveSixViews(origCube: Cubie, faceStr: string, nodeBudget: number): { moves: number[]; spent: number } {
+  if (isSolved(origCube)) return { moves: [], spent: 0 };
+  const views: View[] = [];
+  for (let axis = 0; axis < 3; axis++) {
+    views.push(makeView(faceStr, axis, 0));
+    views.push(makeView(faceStr, axis, 1));
+  }
+
+  const path = new Int8Array(32);
+  let best: number[] | null = null;
+  let bestLen = 25;
+  let spent = 0;
+  let viewLimit = 0;
+  let viewHitLimit = false;
+  let doneAll = false;
+  let curV: View = views[0];
+
+  function phase2(depth: number, togo: number, cp: number, ep: number, mp: number, last: number, bound: boolean): boolean {
+    if (++spent > viewLimit) { viewHitLimit = true; return false; }
+    const next = bound ? NEXT2_BOUND[last] : NEXT2[last];
+    const cpB = cp * 10, epB = ep * 10, mpB = mp * 10;
+    if (togo === 1) {
+      for (let k = 0; k < next.length; k++) {
+        const mi = next[k];
+        if (cpermMove2[cpB + mi] === 0 && mpermMove2[mpB + mi] === 0 && epermMove2[epB + mi] === 0) {
+          path[depth] = MOVES2[mi];
+          return true;
+        }
+      }
+      return false;
+    }
+    const nt = togo - 1;
+    for (let k = 0; k < next.length; k++) {
+      const mi = next[k];
+      const ncp = cpermMove2[cpB + mi];
+      const nep = epermMove2[epB + mi];
+      const nmp = mpermMove2[mpB + mi];
+      const cs = cperm2sym[ncp], cc = cs >>> 4, csym = cs & 15;
+      if (prunCPermEComb[cc * N_COMB8 + ecombConj[perm8ToComb[nep] * 16 + csym]] > nt) continue;
+      const es = eperm2sym[nep], ec = es >>> 4, esym = es & 15;
+      if (prunEPermCComb[ec * N_COMB8 + ccombConj[perm8ToComb[ncp] * 16 + esym]] > nt) continue;
+      if (prunCPermMPerm[cc * N_MPERM + mpermConj[nmp * 16 + csym]] > nt) continue;
+      if (prunEPermMPerm[ec * N_MPERM + mpermConj[nmp * 16 + esym]] > nt) continue;
+      const m = MOVES2[mi];
+      path[depth] = m;
+      if (phase2(depth + 1, nt, ncp, nep, nmp, (m / 3) | 0, false)) return true;
+      if (viewHitLimit) return false;
+    }
+    return false;
+  }
+
+  function startPhase2(d1: number) {
+    if ((spent += 2) > viewLimit) { viewHitLimit = true; return; }
+    const maxD2 = bestLen - 1 - d1;
+    if (maxD2 < 0) return;
+    let e4 = curV.e40, uc4 = curV.uc40, dc4 = curV.dc40;
+    for (let i = 0; i < d1; i++) {
+      const m = path[i];
+      e4 = edge4Move[e4 * 18 + m];
+      uc4 = corn4Move[uc4 * 18 + m];
+      dc4 = corn4Move[dc4 * 18 + m];
+    }
+    const mp = e4;
+    const cp = merge8[(((uc4 / 24) | 0) * 24 + (uc4 % 24)) * 24 + (dc4 % 24)];
+    const cs = cperm2sym[cp], cc = cs >>> 4, csym = cs & 15;
+    let d2min = prunCPermMPerm[cc * N_MPERM + mpermConj[mp * 16 + csym]];
+    if (d2min > maxD2) return;
+
+    let u4 = curV.u40, d4 = curV.d40;
+    for (let i = 0; i < d1; i++) {
+      const m = path[i];
+      u4 = edge4Move[u4 * 18 + m];
+      d4 = edge4Move[d4 * 18 + m];
+    }
+    const ep = merge8[(comb12to8[(u4 / 24) | 0] * 24 + (u4 % 24)) * 24 + (d4 % 24)];
+    let t = prunCPermEComb[cc * N_COMB8 + ecombConj[perm8ToComb[ep] * 16 + csym]];
+    if (t > d2min) d2min = t;
+    if (d2min > maxD2) return;
+    const es = eperm2sym[ep], ec = es >>> 4, esym = es & 15;
+    t = prunEPermCComb[ec * N_COMB8 + ccombConj[perm8ToComb[cp] * 16 + esym]];
+    if (t > d2min) d2min = t;
+    if (d2min > maxD2) return;
+    t = prunEPermMPerm[ec * N_MPERM + mpermConj[mp * 16 + esym]];
+    if (t > d2min) d2min = t;
+    if (d2min > maxD2) return;
+
+    if (d2min === 0) {
+      if (cp === 0 && ep === 0 && mp === 0) {
+        const cand = mapSolution(path, d1, curV.invSym, curV.inv);
+        if (verify(origCube, cand)) {
+          best = cand;
+          bestLen = d1;
+          if (bestLen <= 13) doneAll = true;
+        }
+      }
+      return;
+    }
+
+    const last = d1 === 0 ? 6 : (path[d1 - 1] / 3) | 0;
+    for (let d2 = d2min; d1 + d2 < bestLen; d2++) {
+      if (phase2(d1, d2, cp, ep, mp, last, d1 > 0)) {
+        const cand = mapSolution(path, d1 + d2, curV.invSym, curV.inv);
+        if (verify(origCube, cand)) {
+          best = cand;
+          bestLen = d1 + d2;
+          if (bestLen <= 13) doneAll = true;
+        }
+        return;
+      }
+      if (viewHitLimit) return;
+    }
+  }
+
+  function phase1(depth: number, togo: number, twist: number, flip: number, slice: number, last: number) {
+    if (++spent > viewLimit) { viewHitLimit = true; return; }
+    const tB = twist * 18, fB = flip * 18, sB = slice * 18;
+    if (togo === 1) {
+      const next = NEXT1_LAST[last];
+      for (let k = 0; k < next.length; k++) {
+        const m = next[k];
+        if (twistMove[tB + m] === 0 && flipMove[fB + m] === 0 && sliceMove[sB + m] === 0) {
+          path[depth] = m;
+          startPhase2(depth + 1);
+          if (viewHitLimit || doneAll || depth + 1 >= bestLen) return;
+        }
+      }
+      return;
+    }
+    const next = NEXT1[last];
+    const nt = togo - 1;
+    for (let k = 0; k < next.length; k++) {
+      const m = next[k];
+      const ntTwist = twistMove[tB + m];
+      const ntFlip = flipMove[fB + m];
+      const fs = flip2sym[ntFlip];
+      const fcls = fs >>> 4, fsym = fs & 15;
+      if (prunTwistFlip[fcls * N_TWIST + twistConj[ntTwist * 16 + fsym]] > nt) continue;
+      const ntSlice = sliceMove[sB + m];
+      if (prunSliceFlip[fcls * N_SLICE + sliceConj[ntSlice * 16 + fsym]] > nt) continue;
+      const ts = twist2sym[ntTwist];
+      if (prunSliceTwist[(ts >>> 4) * N_SLICE + sliceConj[ntSlice * 16 + (ts & 15)]] > nt) continue;
+      if (nt === 1 && ntTwist === 0 && ntFlip === 0 && ntSlice === 0) continue;
+      if (nt === 2 && ntTwist === 0 && ntFlip === 0 && ntSlice === 0) continue;
+      path[depth] = m;
+      phase1(depth + 1, nt, ntTwist, ntFlip, ntSlice, (m / 3) | 0);
+      if (viewHitLimit || doneAll || depth + togo >= bestLen) return;
+    }
+  }
+
+  const active = new Uint8Array(6).fill(1);
+  let activeCount = 6;
+
+  for (let d1 = 0; d1 < bestLen && !doneAll && activeCount > 0 && spent < nodeBudget; d1++) {
+    let remAct = activeCount;
+    for (let vi = 0; vi < 6 && !doneAll && spent < nodeBudget; vi++) {
+      if (!active[vi]) continue;
+      const v = views[vi];
+      curV = v;
+      if (v.minD1 > d1) { remAct--; continue; }
+      viewLimit = spent + Math.ceil((nodeBudget - spent) / remAct);
+      viewHitLimit = false;
+      if (d1 === 0) {
+        if (v.twist0 === 0 && v.flip0 === 0 && v.slice0 === 0) startPhase2(0);
+      } else {
+        phase1(0, d1, v.twist0, v.flip0, v.slice0, 6);
+      }
+      if (viewHitLimit) {
+        active[vi] = 0;
+        activeCount--;
+      }
+      remAct--;
+    }
+  }
+
+  return { moves: best ?? [], spent };
+}
+
 // ---------------------------------------------------------------- main
 initTables();
 const I = process.env.MAKEFUN_INPUT_DIR ?? '/input';
 const O = process.env.MAKEFUN_OUTPUT_DIR ?? '/output';
 const ids = readdirSync(I).sort();
-const PER_CUBE_BUDGET = 2_000_000;
+const PER_CUBE_BUDGET = 4_000_000;
 let pool = 0;
 
 for (const id of ids) {
   const faceStr = readFileSync(join(I, id, 'cube.txt'), 'utf8').trim();
   const cube = fromFacelets(faceStr);
   const budget = PER_CUBE_BUDGET + pool;
-  let { moves, spent } = solveOne(cube, budget);
-  if (!verify(cube, moves)) {
-    // Fallback with unlimited first solve if somehow unverified
-    moves = solveOne(cube, 50_000_000).moves;
+  let { moves, spent } = solveSixViews(cube, faceStr, budget);
+  if (moves.length === 0 && !isSolved(cube) || !verify(cube, moves)) {
+    moves = solveSixViews(cube, faceStr, 50_000_000).moves;
   }
   pool = Math.max(0, budget - spent);
   mkdirSync(join(O, id), { recursive: true });

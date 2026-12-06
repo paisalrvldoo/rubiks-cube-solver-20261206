@@ -1,0 +1,12 @@
+node_modules/
+sets/
+logs/
+*.log
+transcripts/
+out/
+tmp/
+*keypair*
+*.key
+*.pem
+id.json
+.env*
